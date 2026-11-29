@@ -484,7 +484,7 @@ def build_features(sol, btc, eth, funding, fg, tvl, macro, cfg):
     hr = d.index.hour + d.index.minute / 60
     d["hour_sin"] = np.sin(2 * np.pi * hr / 24)
     d["hour_cos"] = np.cos(2 * np.pi * hr / 24)
-    d["weekend"] = (d.index.dayofweek >= 5).astype(float)
+    d["weekend"] = (d.index.day_of_week >= 5).astype(float)
     extra += ["hour_sin", "hour_cos", "weekend"]
 
     if funding is not None:
@@ -1021,7 +1021,7 @@ def save_reports(nm, res, cfg, ts, status):
 def retrain(dd, base, full, A, cfg, health=None):
     health = {} if health is None else health
     sides = [1, -1] if cfg.allow_short else [1]
-    models, gates, why = {}, {}, {}
+    models, gates, why, shadow = {}, {}, {}, {}
     ts = dd.index[-1]
     for side in sides:
         nm, lab = name_of(side), LABEL[side]
@@ -1032,6 +1032,7 @@ def retrain(dd, base, full, A, cfg, health=None):
             gates[side] = "off"
             why[side] = [f"сторону вимкнено після {cfg.disable_after_fails} невдалих перевірок підряд"]
             print(f"\n--- {nm}: ВИМКНЕНО динамічно (пробна перевірка через {left} перенавчань) ---")
+            shadow[side] = make_model(cfg).fit(dd.dropna(subset=[lab])[full], dd.dropna(subset=[lab])[lab])
             continue
         print(f"\n--- {nm}: перенавчання та OOS-перевірка (модель: {cfg.model}) ---")
         rb = evaluate(dd, base, A, cfg, side)
@@ -1057,6 +1058,8 @@ def retrain(dd, base, full, A, cfg, health=None):
         save_reports(nm, rf, cfg, ts, status + ("/off" if off else ""))
         if off:
             gates[side], why[side] = "off", w
+            tr_ = dd.dropna(subset=[lab])
+            shadow[side] = make_model(cfg).fit(tr_[full], tr_[lab])  # shadow: лише для журналу, торгівлі не стосується
             continue
         train = dd.dropna(subset=[lab])
         model = make_model(cfg).fit(train[full], train[lab])
@@ -1069,7 +1072,7 @@ def retrain(dd, base, full, A, cfg, health=None):
     else:
         print(f"\nЗвіти збережено в {REPORTS}/ (CSV; для PNG встановіть matplotlib)")
     return dict(key=cfg_key(cfg), models=models, feats=full, trained_at=ts, gates=gates, why=why,
-                health=health)
+                health=health, shadow=shadow)
 
 
 def analyze(cfg, force=False, reset_pf=False):
@@ -1101,7 +1104,8 @@ def analyze(cfg, force=False, reset_pf=False):
         return
 
     need = (force or state is None or state["key"] != cfg_key(cfg)
-            or int((dd.index > state["trained_at"]).sum()) >= cfg.retrain_every)
+            or int((dd.index > state["trained_at"]).sum()) >= cfg.retrain_every
+            or any(g == "off" and s not in state.get("shadow", {}) for s, g in state["gates"].items()))
 
     print(f"\n=== SOLUSDT [{cfg.interval}] остання ЗАКРИТА свічка: {last_ts} UTC ===")
     ctx = [f"ціна {last['close']:.3f}", f"RSI {last['rsi']:.1f}", f"ATR {last['atr_pct']*100:.2f}%",
@@ -1141,14 +1145,18 @@ def analyze(cfg, force=False, reset_pf=False):
         prev = state.get("health", {}) if state and state["key"] == cfg_key(cfg) else {}
         state = retrain(dd, base, full, A, cfg, prev)
 
-    probs = {s: float(m.predict_proba(dd[state["feats"]].iloc[[-1]])[0, 1]) for s, m in state["models"].items()}
+    X_last = dd[state["feats"]].iloc[[-1]]
+    probs = {s: float(m.predict_proba(X_last)[0, 1]) for s, m in state["models"].items()}
+    shadow_p = {s: float(m.predict_proba(X_last)[0, 1]) for s, m in state.get("shadow", {}).items() if s not in probs}
     score = rule_score(last)
-    decision, side, sig, mult = decide(last, probs, state["gates"], cfg, dq_ok)
+    decision, side, sig, mult = decide(last, probs, state["gates"], cfg, dq_ok)  # shadow-прогнози в рішенні не беруть участі
 
     print(f"\nСкор правил {score:+d} (long >= {cfg.min_score}, short <= -{cfg.min_score})")
     for s, g in state["gates"].items():
         if g == "off":
-            print(f"{name_of(s)}: ВИМКНЕНО динамічно (gate не проходив {cfg.disable_after_fails} перенавчань підряд)")
+            sp = shadow_p.get(s)
+            print(f"{name_of(s)}: ВИМКНЕНО динамічно (gate не проходив {cfg.disable_after_fails} перенавчань підряд)"
+                  + (f"; shadow P={sp*100:.1f}% (лише для журналу)" if sp is not None else ""))
         else:
             print(f"P({name_of(s)}: угода у плюс) = {probs[s]*100:.1f}% (поріг {cfg.thr*100:.0f}%) | gate: {g}")
     f = last.get("funding", np.nan)
@@ -1200,7 +1208,7 @@ def analyze(cfg, force=False, reset_pf=False):
     save_pf(pf)
     state["last_bar"] = last_ts
     joblib.dump(state, CACHE / "state_v5.joblib")
-    log_decision(last_ts, last, probs, score, decision, sig, state["gates"], size, action, pf["equity"])
+    log_decision(last_ts, last, {**shadow_p, **probs}, score, decision, sig, state["gates"], size, action, pf["equity"])
 
 
 def sleep_until_next_close(cfg):

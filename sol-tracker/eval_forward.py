@@ -81,6 +81,15 @@ def evaluate_side(name, y, p, score, block, cfg, min_samples):
     print("  калібрування: " + "; ".join(f"{str(i)} n={int(r.n)} прогноз {r.pred*100:.0f}% факт {r.real*100:.0f}%" for i, r in cal.iterrows()))
 
 
+def forecast_groups(log, side):
+    direction = "long" if side == 1 else "short"
+    p = "p_" + direction
+    gate = log["gate_" + direction]
+    for title, mask in (("основна модель (pass/soft/fail)", gate.isin(["pass", "soft", "fail"])),
+                        ("тіньова модель (off; без торгівлі)", gate.eq("off"))):
+        yield title, log.loc[mask & log[p].notna(), [p, "score"]]
+
+
 def main():
     ap = argparse.ArgumentParser(description="Форвардна оцінка signals_log_v5.csv")
     ap.add_argument("--log", default=str(m.LOG))
@@ -129,12 +138,15 @@ def main():
     for side, pcol, lab in ((1, "p_long", "label_L"), (-1, "p_short", "label_S")):
         if pcol not in lg or lg[pcol].notna().sum() == 0:
             continue
-        j = lg[[pcol, "score"]].join(d[lab], how="inner").dropna(subset=[pcol, lab, "score"])
-        if j.empty:
-            print(f"\n--- {m.name_of(side)}: ще немає завершених угод для оцінки ---")
-            continue
-        score = (j["score"] * side).to_numpy(dtype=float)  # для шорту дзеркальний знак
-        evaluate_side(m.name_of(side), j[lab].to_numpy(dtype=int), j[pcol].to_numpy(dtype=float), score, block, cfg, ns.min_samples)
+        for title, records in forecast_groups(lg, side):
+            name = f"{m.name_of(side)} — {title}"
+            j = records.join(d[lab], how="inner").dropna()
+            if j.empty:
+                print(f"\n--- {name}: прогнозів={len(records)}, оцінених=0 ---")
+                continue
+            score = (j["score"] * side).to_numpy(dtype=float)
+            evaluate_side(name, j[lab].to_numpy(dtype=int), j[pcol].to_numpy(dtype=float),
+                          score, block, cfg, ns.min_samples)
     print("\nПам'ятайте: перевіряється кілька метрик (ML/правила x long/short), тому окремий \"значущий\" результат може бути випадковістю.\n"
           "Шукайте стабільність: повторіть оцінку через тиждень на нових даних, не змінюючи модель і параметри посеред збору.")
 
